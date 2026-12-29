@@ -2,16 +2,22 @@ package fullnode
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
+	"github.com/go-logr/logr"
 	cosmosv1 "github.com/strangelove-ventures/cosmos-operator/api/v1"
 	"github.com/strangelove-ventures/cosmos-operator/internal/diff"
 	"github.com/strangelove-ventures/cosmos-operator/internal/kube"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -1178,4 +1184,141 @@ func updatePod(t *testing.T, crdName string, ordinal int, pods []*corev1.Pod, up
 	}
 
 	require.FailNow(t, "pod not found", podName)
+}
+
+type deleteRecorder struct {
+	*mockPodClient
+	deleted []string
+	uids    []types.UID
+	err     error
+}
+
+func (c *deleteRecorder) Delete(_ context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	var o client.DeleteOptions
+	for _, opt := range opts {
+		opt.ApplyToDelete(&o)
+	}
+	c.deleted = append(c.deleted, obj.GetName())
+	if o.Preconditions != nil && o.Preconditions.UID != nil {
+		c.uids = append(c.uids, *o.Preconditions.UID)
+	}
+	return c.err
+}
+
+type invalidatorFunc func(client.ObjectKey, []string)
+
+func (f invalidatorFunc) Invalidate(key client.ObjectKey, pods []string) { f(key, pods) }
+
+func TestPodControl_Reconcile_FailedPods(t *testing.T) {
+	t.Parallel()
+
+	setup := func(t *testing.T, replicas int32) (*cosmosv1.CosmosFullNode, []*corev1.Pod) {
+		crd := defaultCRD()
+		crd.Name = "hub"
+		crd.Namespace = "test"
+		crd.Spec.Replicas = replicas
+
+		pods, err := BuildPods(&crd, nil)
+		require.NoError(t, err)
+		existing := diff.New(nil, pods).Creates()
+		for _, pod := range existing {
+			pod.UID = types.UID("uid-" + pod.Name)
+			pod.Status.Phase = corev1.PodRunning
+		}
+		return &crd, existing
+	}
+
+	evict := func(pod *corev1.Pod) {
+		pod.Status.Phase = corev1.PodFailed
+		pod.Status.Reason = "Evicted"
+		pod.Status.Message = "The node was low on resource: memory."
+	}
+
+	t.Run("deletes only the failed pod and requeues", func(t *testing.T) {
+		crd, existing := setup(t, 2)
+		evict(existing[1])
+
+		mClient := &deleteRecorder{mockPodClient: newMockPodClient(existing)}
+		var invalidated []string
+		control := NewPodControl(mClient, invalidatorFunc(func(_ client.ObjectKey, pods []string) {
+			invalidated = append(invalidated, pods...)
+		}))
+		syncInfo := map[string]*cosmosv1.SyncInfoPodStatus{"hub-0": {InSync: ptr(true)}, "hub-1": {}}
+
+		requeue, err := control.Reconcile(context.Background(), nopReporter, crd, nil, syncInfo)
+		require.NoError(t, err)
+		require.True(t, requeue)
+		require.Equal(t, []string{"hub-1"}, mClient.deleted)
+		require.Equal(t, []types.UID{"uid-hub-1"}, mClient.uids)
+		require.Equal(t, []string{"hub-1"}, invalidated)
+		require.NotContains(t, syncInfo, "hub-1")
+		require.Contains(t, syncInfo, "hub-0")
+		require.Zero(t, mClient.CreateCount)
+
+		// Once the failed pod is gone, the next reconcile creates the replacement.
+		mClient.setPods(existing[:1])
+		requeue, err = control.Reconcile(context.Background(), nopReporter, crd, nil, syncInfo)
+		require.NoError(t, err)
+		require.True(t, requeue)
+		require.Equal(t, 1, mClient.CreateCount)
+		require.Equal(t, "hub-1", mClient.LastCreateObject.Name)
+	})
+
+	t.Run("records a warning event with the failure details", func(t *testing.T) {
+		crd, existing := setup(t, 1)
+		evict(existing[0])
+
+		recorder := record.NewFakeRecorder(1)
+		reporter := kube.NewEventReporter(logr.Discard(), recorder, crd)
+
+		mClient := &deleteRecorder{mockPodClient: newMockPodClient(existing)}
+		_, err := NewPodControl(mClient, nil).Reconcile(context.Background(), reporter, crd, nil, nil)
+		require.NoError(t, err)
+
+		require.Len(t, recorder.Events, 1)
+		require.Equal(t,
+			"Warning PodFailed deleted failed pod hub-0: Evicted: The node was low on resource: memory.",
+			<-recorder.Events,
+		)
+	})
+
+	t.Run("ignores running, pending and terminating pods", func(t *testing.T) {
+		crd, existing := setup(t, 3)
+		existing[1].Status.Phase = corev1.PodPending
+		evict(existing[2])
+		existing[2].DeletionTimestamp = ptr(metav1.Now())
+
+		mClient := &deleteRecorder{mockPodClient: newMockPodClient(existing)}
+		requeue, err := NewPodControl(mClient, nil).Reconcile(context.Background(), nopReporter, crd, nil, nil)
+		require.NoError(t, err)
+		require.False(t, requeue)
+		require.Empty(t, mClient.deleted)
+	})
+
+	t.Run("treats not found and conflict as deleted", func(t *testing.T) {
+		gr := schema.GroupResource{Resource: "pods"}
+		for _, delErr := range []error{
+			apierrors.NewNotFound(gr, "hub-0"),
+			apierrors.NewConflict(gr, "hub-0", errors.New("uid mismatch")),
+		} {
+			crd, existing := setup(t, 1)
+			evict(existing[0])
+
+			mClient := &deleteRecorder{mockPodClient: newMockPodClient(existing), err: delErr}
+			requeue, err := NewPodControl(mClient, nil).Reconcile(context.Background(), nopReporter, crd, nil, nil)
+			require.NoError(t, err)
+			require.True(t, requeue)
+		}
+	})
+
+	t.Run("returns a transient error when delete fails", func(t *testing.T) {
+		crd, existing := setup(t, 1)
+		evict(existing[0])
+
+		mClient := &deleteRecorder{mockPodClient: newMockPodClient(existing), err: errors.New("boom")}
+		requeue, err := NewPodControl(mClient, nil).Reconcile(context.Background(), nopReporter, crd, nil, nil)
+		require.Error(t, err)
+		require.True(t, err.IsTransient())
+		require.True(t, requeue)
+	})
 }
