@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/go-logr/logr"
 	cosmosv1 "github.com/strangelove-ventures/cosmos-operator/api/v1"
 	"github.com/strangelove-ventures/cosmos-operator/internal/diff"
 	"github.com/strangelove-ventures/cosmos-operator/internal/kube"
@@ -16,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -1260,6 +1262,24 @@ func TestPodControl_Reconcile_FailedPods(t *testing.T) {
 		require.True(t, requeue)
 		require.Equal(t, 1, mClient.CreateCount)
 		require.Equal(t, "hub-1", mClient.LastCreateObject.Name)
+	})
+
+	t.Run("records a warning event with the failure details", func(t *testing.T) {
+		crd, existing := setup(t, 1)
+		evict(existing[0])
+
+		recorder := record.NewFakeRecorder(1)
+		reporter := kube.NewEventReporter(logr.Discard(), recorder, crd)
+
+		mClient := &deleteRecorder{mockPodClient: newMockPodClient(existing)}
+		_, err := NewPodControl(mClient, nil).Reconcile(context.Background(), reporter, crd, nil, nil)
+		require.NoError(t, err)
+
+		require.Len(t, recorder.Events, 1)
+		require.Equal(t,
+			"Warning PodFailed deleted failed pod hub-0: Evicted: The node was low on resource: memory.",
+			<-recorder.Events,
+		)
 	})
 
 	t.Run("ignores running, pending and terminating pods", func(t *testing.T) {
