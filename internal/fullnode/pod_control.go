@@ -8,6 +8,7 @@ import (
 	"github.com/strangelove-ventures/cosmos-operator/internal/diff"
 	"github.com/strangelove-ventures/cosmos-operator/internal/kube"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -58,6 +59,17 @@ func (pc PodControl) Reconcile(
 		client.MatchingFields{kube.ControllerOwnerField: crd.Name},
 	); err != nil {
 		return false, kube.TransientError(fmt.Errorf("list existing pods: %w", err))
+	}
+
+	// Failed is terminal: the kubelet never restarts containers in the pod, and the diff below compares only name and
+	// revision, so a failed pod would otherwise be treated as up to date.
+	deletedFailed, err := pc.deleteFailedPods(ctx, reporter, crd, pods.Items, syncInfo)
+	if err != nil {
+		return true, kube.TransientError(err)
+	}
+	if deletedFailed {
+		// The pod name must be released before the replacement can be created.
+		return true, nil
 	}
 
 	wantPods, err := BuildPods(crd, cksums)
@@ -299,4 +311,49 @@ func (pc PodControl) Reconcile(
 
 	// Finished, pod state matches CRD.
 	return false, nil
+}
+
+// deleteFailedPods deletes pods in the Failed phase, e.g. after a node-pressure eviction or a node shutdown.
+// It returns true if at least one pod was deleted.
+// Failed pods serve no traffic, so maxUnavailable does not apply.
+func (pc PodControl) deleteFailedPods(
+	ctx context.Context,
+	reporter kube.Reporter,
+	crd *cosmosv1.CosmosFullNode,
+	pods []corev1.Pod,
+	syncInfo map[string]*cosmosv1.SyncInfoPodStatus,
+) (bool, error) {
+	var deleted []string
+
+	defer func() {
+		if pc.cacheInvalidator != nil && len(deleted) > 0 {
+			pc.cacheInvalidator.Invalidate(client.ObjectKeyFromObject(crd), deleted)
+		}
+	}()
+
+	for i := range pods {
+		pod := &pods[i]
+		if pod.Status.Phase != corev1.PodFailed || pod.DeletionTimestamp != nil {
+			continue
+		}
+
+		// The UID precondition prevents a stale cache from deleting a replacement pod with the same name.
+		// A conflict means the failed pod is already gone.
+		err := pc.client.Delete(ctx, pod,
+			client.PropagationPolicy(metav1.DeletePropagationForeground),
+			client.Preconditions{UID: &pod.UID},
+		)
+		if client.IgnoreNotFound(err) != nil && !apierrors.IsConflict(err) {
+			return len(deleted) > 0, fmt.Errorf("delete failed pod %q: %w", pod.Name, err)
+		}
+
+		reporter.Info("Deleted failed pod", "name", pod.Name, "reason", pod.Status.Reason, "message", pod.Status.Message)
+		// Recorded on the CosmosFullNode because the pod's status is lost with the pod.
+		reporter.RecordError("PodFailed", fmt.Errorf("deleted failed pod %s: %s: %s", pod.Name, pod.Status.Reason, pod.Status.Message))
+
+		delete(syncInfo, pod.Name)
+		deleted = append(deleted, pod.Name)
+	}
+
+	return len(deleted) > 0, nil
 }
